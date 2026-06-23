@@ -113,8 +113,13 @@ func GetIAMUserResource() schema.Resource {
 			return nil
 		},
 		RowField: schema.RowField{
-			ResourceId:   "$.User.UserId",
-			ResourceName: "$.User.UserName",
+			// GetUser actually returns GetUserResult wrapped as {"User": {...}},
+			// so the user object lands at Detail.User.User (not Detail.User).
+			// Using the shallower path makes both fields nil and, for a Global
+			// resource, falls back to CloudAccountId for every user, collapsing
+			// all of them onto one row.
+			ResourceId:   "$.User.User.UserId",
+			ResourceName: "$.User.User.UserName",
 		},
 		Regions: []string{
 			"cn-beijing-6",  // 华北1（北京）
