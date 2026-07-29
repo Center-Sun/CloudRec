@@ -16,10 +16,11 @@
 package collector
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -70,6 +71,7 @@ import (
 	"github.com/aws/smithy-go/logging"
 	"github.com/core-sdk/log"
 	"github.com/core-sdk/schema"
+	"go.uber.org/zap"
 )
 
 // Services contains regional client of AWS services
@@ -424,14 +426,64 @@ func initOpenSearchClient(cfg aws.Config) *opensearch.Client {
 	return opensearch.NewFromConfig(cfg)
 }
 
+// awsSDKLogger forwards the AWS SDK's log output into the CloudRec logger.
+//
+// It replaces a logging.NewStandardLogger(&bytes.Buffer{}) whose buffer was
+// never read: the SDK dutifully produced retry and throttling diagnostics for
+// every request and they were all discarded. That mattered because several
+// collectors swallow a failed secondary describe call and persist a null field
+// (see DescribeSecurityGroupDetailsByFilters), so when a null shows up in an
+// asset there was no way to tell "the resource has no such attribute" from
+// "the call to fetch it failed, and here is why".
+type awsSDKLogger struct {
+	ctx context.Context
+}
+
+// WithContext satisfies logging.ContextLogger so each line carries the
+// account / region / trace fields the collector puts on its context.
+func (l awsSDKLogger) WithContext(ctx context.Context) logging.Logger {
+	return awsSDKLogger{ctx: ctx}
+}
+
+func (l awsSDKLogger) Logf(classification logging.Classification, format string, v ...any) {
+	logger := log.GetWLogger()
+	if l.ctx != nil {
+		logger = log.CtxLogger(l.ctx)
+	}
+	msg := fmt.Sprintf(format, v...)
+	if classification == logging.Warn {
+		logger.Warn("aws sdk", zap.String("sdkLog", msg))
+		return
+	}
+	// The SDK classifies retry notices as Debug, but the collector logger runs
+	// at Info level, so mapping straight across would drop exactly the lines
+	// this logger exists to surface. Volume stays bounded: only LogRetries is
+	// on by default and it emits solely when a request is actually retried.
+	logger.Info("aws sdk", zap.String("sdkLog", msg))
+}
+
+// awsClientLogMode decides how much the SDK reports.
+//
+// LogRetries is always on. It is silent in the happy path and fires only when a
+// request is being retried, which is the signal that separates API throttling
+// from an expiring collection deadline.
+//
+// LogRequest is opt-in via AWS_COLLECTOR_LOG_REQUESTS=true: it emits a line per
+// API call, and request headers carry the SigV4 Authorization credential scope
+// (Credential=AKIA.../<date>/<region>/...). Enabling it by default would put an
+// access key id into task.log on every request.
+func awsClientLogMode() aws.ClientLogMode {
+	if strings.EqualFold(os.Getenv("AWS_COLLECTOR_LOG_REQUESTS"), "true") {
+		return aws.LogRetries | aws.LogRequest
+	}
+	return aws.LogRetries
+}
+
 // BuildConfigWithRegion returns validate aws route with the region passed in
 func buildConfigWithRegion(region string, ak string, sk string) (aws.Config, error) {
-	var loggerBuf bytes.Buffer
-	logger := logging.NewStandardLogger(&loggerBuf)
-
 	cfg, err := config.LoadDefaultConfig(context.Background(),
-		config.WithLogger(logger), //could be application logger ,https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/aws#ClientLogMode
-		config.WithClientLogMode(aws.LogRetries|aws.LogRequest),
+		config.WithLogger(awsSDKLogger{}),
+		config.WithClientLogMode(awsClientLogMode()),
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(ak, sk, "")),
 		config.WithRegion(region),
 		config.WithRetryMode(aws.RetryModeAdaptive), //https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html

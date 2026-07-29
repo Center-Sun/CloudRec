@@ -18,8 +18,12 @@ package s3
 import (
 	"context"
 	"encoding/json"
+	"errors"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/cloudrec/aws/collector"
 	"github.com/core-sdk/constant"
 	"github.com/core-sdk/log"
@@ -117,7 +121,18 @@ func getBucketPolicy(ctx context.Context, c *s3.Client, bucket types.Bucket) (po
 	PolicyOutput, err := c.GetBucketPolicy(ctx, PolicyInput)
 
 	if err != nil {
-		// cloud be NoSuchBucketPolicy error
+		// A bucket with no policy attached is the common case and GetBucketPolicy
+		// reports it as an error, so staying quiet on NoSuchBucketPolicy keeps
+		// this from emitting a line per policy-less bucket. Anything else —
+		// AccessDenied above all — means a bucket that may well have a public
+		// policy gets persisted with Policy: null and reads as safe, so that
+		// case is worth a log.
+		var apiErr smithy.APIError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "NoSuchBucketPolicy" {
+			log.CtxLogger(ctx).Warn("get bucket policy failed, persisting null Policy",
+				zap.Error(err), zap.NamedError("ctxErr", ctx.Err()),
+				zap.String("bucket", aws.ToString(bucket.Name)))
+		}
 		return nil
 	}
 

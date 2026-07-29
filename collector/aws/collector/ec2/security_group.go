@@ -96,6 +96,18 @@ func DescribeSecurityGroupDetailsByFilters(ctx context.Context, c *ec2.Client, f
 
 	securityGroups, err := describeSecurityGroupsByFilters(ctx, c, filters)
 	if err != nil {
+		// Callers embed this result directly (ELB.SecurityGroups,
+		// EC2 InstanceDetail.SecurityGroups) and still push the record, so
+		// returning nil persists an asset whose null SecurityGroups is
+		// indistinguishable from a resource that genuinely has none — and any
+		// rule reading the field then evaluates to "no ingress".
+		//
+		// ctxErr tells the two causes apart: present means the per-region
+		// collection deadline in core-sdk schema/platform.go expired while
+		// enriching, absent means the describe call itself failed (throttling,
+		// missing ec2:DescribeSecurityGroups, ...).
+		log.CtxLogger(ctx).Warn("describe security group details failed, persisting null SecurityGroups",
+			zap.Error(err), zap.NamedError("ctxErr", ctx.Err()))
 		return nil
 	}
 

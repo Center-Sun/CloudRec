@@ -151,6 +151,11 @@ func DescribeSubnetsByFilters(ctx context.Context, c *ec2.Client, filters []type
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
+			// Discarding the partial page keeps VPCDetail.Subnets null rather
+			// than short; log so the null is attributable. See
+			// DescribeSecurityGroupDetailsByFilters for what ctxErr means.
+			log.CtxLogger(ctx).Warn("describe subnets failed, persisting null Subnets",
+				zap.Error(err), zap.NamedError("ctxErr", ctx.Err()))
 			return nil
 		}
 		subnets = append(subnets, page.Subnets...)
@@ -164,6 +169,8 @@ func DescribeVpcsByFilters(ctx context.Context, c *ec2.Client, filters []types.F
 	}
 	output, err := c.DescribeVpcs(ctx, input)
 	if err != nil {
+		log.CtxLogger(ctx).Warn("describe vpcs failed, returning no VPCs",
+			zap.Error(err), zap.NamedError("ctxErr", ctx.Err()))
 		return nil
 	}
 	vpcs = append(vpcs, output.Vpcs...)
@@ -171,6 +178,8 @@ func DescribeVpcsByFilters(ctx context.Context, c *ec2.Client, filters []types.F
 		input.NextToken = output.NextToken
 		output, err = c.DescribeVpcs(ctx, input)
 		if err != nil {
+			log.CtxLogger(ctx).Warn("describe vpcs failed mid-pagination, dropping VPCs collected so far",
+				zap.Error(err), zap.NamedError("ctxErr", ctx.Err()))
 			return nil
 		}
 		vpcs = append(vpcs, output.Vpcs...)

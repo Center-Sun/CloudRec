@@ -22,7 +22,9 @@ import (
 	"github.com/cloudrec/aws/collector"
 	"github.com/cloudrec/aws/collector/ec2/utils"
 	"github.com/core-sdk/constant"
+	"github.com/core-sdk/log"
 	"github.com/core-sdk/schema"
+	"go.uber.org/zap"
 )
 
 // GetNetworkAclResource returns a NetworkAcl Resource
@@ -106,6 +108,10 @@ func DescribeNetworkAclsByFilters(ctx context.Context, c *ec2.Client, filters []
 	}
 	output, err := c.DescribeNetworkAcls(ctx, input)
 	if err != nil {
+		// VPCDetail.ACLs goes null while the VPC is still persisted; see
+		// DescribeSecurityGroupDetailsByFilters for what ctxErr distinguishes.
+		log.CtxLogger(ctx).Warn("describe network acls failed, persisting null ACLs",
+			zap.Error(err), zap.NamedError("ctxErr", ctx.Err()))
 		return nil
 	}
 	networkACLs = append(networkACLs, output.NetworkAcls...)
@@ -113,6 +119,8 @@ func DescribeNetworkAclsByFilters(ctx context.Context, c *ec2.Client, filters []
 		input.NextToken = output.NextToken
 		output, err = c.DescribeNetworkAcls(ctx, input)
 		if err != nil {
+			log.CtxLogger(ctx).Warn("describe network acls failed mid-pagination, persisting null ACLs",
+				zap.Error(err), zap.NamedError("ctxErr", ctx.Err()))
 			return nil
 		}
 		networkACLs = append(networkACLs, output.NetworkAcls...)

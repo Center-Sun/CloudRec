@@ -137,7 +137,12 @@ func streamELBDetails(
 	return forEachELB(ctx, c, func(elb types.LoadBalancer) error {
 		listeners, err := describeELBListenersByLoadBalancerArn(ctx, c, elb.LoadBalancerArn)
 		if err != nil {
-			log.CtxLogger(ctx).Warn("DescribeListeners error", zap.Error(err), zap.String("loadBalancerArn", aws.ToString(elb.LoadBalancerArn)))
+			// The LB is still pushed with nil Listeners, so record why: ctxErr
+			// present means the per-region deadline expired mid-enrich, absent
+			// means DescribeListeners itself failed.
+			log.CtxLogger(ctx).Warn("DescribeListeners error, persisting null Listeners",
+				zap.Error(err), zap.NamedError("ctxErr", ctx.Err()),
+				zap.String("loadBalancerArn", aws.ToString(elb.LoadBalancerArn)))
 		}
 		detail := ELBDetail{
 			ELB:       elb,
