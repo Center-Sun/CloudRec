@@ -66,6 +66,20 @@ type InstanceDetail struct {
 func GetInstanceDetail(ctx context.Context, iService schema.ServiceInterface, res chan<- any) (err error) {
 	client := iService.(*collector.Services).EC2
 
+	// Instances in a region share a much smaller set of security groups — one
+	// production region had 185 instances making 264 references to a few dozen
+	// distinct groups — so resolve each group once for this run rather than once
+	// per instance. See MemoizeSecurityGroupDetails for why the per-instance form
+	// loses data once the per-region collection deadline expires.
+	securityGroupDetails := MemoizeSecurityGroupDetails(func(ctx context.Context, groupIDs []string) []SecurityGroupDetail {
+		return DescribeSecurityGroupDetailsByFilters(ctx, client, []types.Filter{
+			{
+				Name:   aws.String("group-id"),
+				Values: groupIDs,
+			},
+		})
+	})
+
 	input := &ec2.DescribeInstancesInput{}
 	for {
 		output, err := client.DescribeInstances(ctx, input)
@@ -76,13 +90,8 @@ func GetInstanceDetail(ctx context.Context, iService schema.ServiceInterface, re
 		for _, reservation := range output.Reservations {
 			for _, instance := range reservation.Instances {
 				res <- InstanceDetail{
-					Instance: instance,
-					SecurityGroups: DescribeSecurityGroupDetailsByFilters(ctx, client, []types.Filter{
-						{
-							Name:   aws.String("group-id"),
-							Values: getInstanceSecurityGroupIds(instance),
-						},
-					}),
+					Instance:       instance,
+					SecurityGroups: securityGroupDetails(ctx, getInstanceSecurityGroupIds(instance)),
 				}
 			}
 		}
