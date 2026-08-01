@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -69,6 +70,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/wafv2"
 	"github.com/aws/smithy-go/logging"
+	"github.com/core-sdk/constant"
 	"github.com/core-sdk/log"
 	"github.com/core-sdk/schema"
 	"go.uber.org/zap"
@@ -451,6 +453,9 @@ func (l awsSDKLogger) Logf(classification logging.Classification, format string,
 		logger = log.CtxLogger(l.ctx)
 	}
 	msg := fmt.Sprintf(format, v...)
+	if code, isCredentialScope := credentialScopeErrorCode(msg); isCredentialScope && !firstCredentialScopeReport(l.ctx, code) {
+		return
+	}
 	if classification == logging.Warn {
 		logger.Warn("aws sdk", zap.String("sdkLog", msg))
 		return
@@ -460,6 +465,53 @@ func (l awsSDKLogger) Logf(classification logging.Classification, format string,
 	// this logger exists to surface. Volume stays bounded: only LogRetries is
 	// on by default and it emits solely when a request is actually retried.
 	logger.Info("aws sdk", zap.String("sdkLog", msg))
+}
+
+// credentialScopeErrorCodes are the API error codes that say the credential
+// cannot act in the region being called at all, rather than that a particular
+// request went wrong.
+//
+// DefaultRegions deliberately spans partitions — cn-north-1 and cn-northwest-1
+// sit alongside the global regions, and thirteen resources pin
+// Regions: {ap-northeast-1, cn-north-1} — so one binary serves both global and
+// China accounts, whichever partition the credential belongs to. The cost is
+// that the other partition's regions fail every call: one production round
+// logged 20728 InvalidClientTokenId responses from cn-north-1 alone. That is a
+// fact about the credential, not 20728 events, so it is reported once per
+// account / region / code and then suppressed.
+var credentialScopeErrorCodes = []string{
+	"InvalidClientTokenId",
+	"AuthFailure",
+	"UnrecognizedClientException",
+	"SignatureDoesNotMatch",
+}
+
+func credentialScopeErrorCode(msg string) (string, bool) {
+	for _, code := range credentialScopeErrorCodes {
+		if strings.Contains(msg, code) {
+			return code, true
+		}
+	}
+	return "", false
+}
+
+// credentialScopeReported keys are account|region|code. The map is process-wide
+// on purpose: the condition it describes is static for the lifetime of a
+// credential, so repeating it every collection round would add nothing.
+var credentialScopeReported sync.Map
+
+// firstCredentialScopeReport reports whether this is the first time the given
+// code has been seen for the context's account and region.
+func firstCredentialScopeReport(ctx context.Context, code string) bool {
+	var account, region string
+	if ctx != nil {
+		account = log.GetCloudAccountId(ctx)
+		if value, ok := ctx.Value(constant.RegionId).(string); ok {
+			region = value
+		}
+	}
+	_, loaded := credentialScopeReported.LoadOrStore(account+"|"+region+"|"+code, struct{}{})
+	return !loaded
 }
 
 // awsClientLogMode decides how much the SDK reports.

@@ -16,10 +16,84 @@
 package collector
 
 import (
+	"context"
 	"testing"
 
 	"github.com/aws/smithy-go/logging"
+	"github.com/core-sdk/constant"
 )
+
+// credentialScopeCtx builds a context carrying the account and region fields
+// firstCredentialScopeReport keys on.
+func credentialScopeCtx(account, region string) context.Context {
+	ctx := context.WithValue(context.Background(), constant.CloudAccountId, account)
+	return context.WithValue(ctx, constant.RegionId, region)
+}
+
+// The message shape is the one a global-partition credential gets from a China
+// region: 20728 of these landed in a single production round.
+const invalidTokenMessage = "request failed with unretryable error https response error " +
+	"StatusCode: 403, RequestID: 7ee32fd6, api error InvalidClientTokenId: " +
+	"The security token included in the request is invalid."
+
+func TestCredentialScopeErrorCodeRecognisesPartitionMismatch(t *testing.T) {
+	code, ok := credentialScopeErrorCode(invalidTokenMessage)
+	if !ok {
+		t.Fatal("InvalidClientTokenId not recognised as a credential-scope error")
+	}
+	if code != "InvalidClientTokenId" {
+		t.Errorf("code = %q, want InvalidClientTokenId", code)
+	}
+}
+
+// Throttling and deadline messages must stay unsuppressed: they are the signal
+// the SDK logger was wired up for in the first place.
+func TestCredentialScopeErrorCodeIgnoresRetryableFailures(t *testing.T) {
+	for _, msg := range []string{
+		"retrying request EC2/DescribeSecurityGroups, attempt 2",
+		"max retry attempts exhausted, max 3",
+		"operation error EC2: DescribeSecurityGroups, context deadline exceeded",
+		"api error Throttling: Rate exceeded",
+	} {
+		if _, ok := credentialScopeErrorCode(msg); ok {
+			t.Errorf("%q was classified as a credential-scope error", msg)
+		}
+	}
+}
+
+func TestFirstCredentialScopeReportReportsOncePerAccountRegionCode(t *testing.T) {
+	ctx := credentialScopeCtx("acct-once", "cn-north-1")
+
+	if !firstCredentialScopeReport(ctx, "InvalidClientTokenId") {
+		t.Fatal("first occurrence should be reported")
+	}
+	for i := 0; i < 5; i++ {
+		if firstCredentialScopeReport(ctx, "InvalidClientTokenId") {
+			t.Fatalf("occurrence %d was reported again; the condition is static", i+2)
+		}
+	}
+}
+
+func TestFirstCredentialScopeReportSeparatesRegionsAccountsAndCodes(t *testing.T) {
+	base := credentialScopeCtx("acct-split", "cn-north-1")
+	if !firstCredentialScopeReport(base, "InvalidClientTokenId") {
+		t.Fatal("first occurrence should be reported")
+	}
+
+	// A different region, account, or code is a distinct fact worth one line.
+	for name, args := range map[string]struct {
+		ctx  context.Context
+		code string
+	}{
+		"other region":  {credentialScopeCtx("acct-split", "cn-northwest-1"), "InvalidClientTokenId"},
+		"other account": {credentialScopeCtx("acct-split-2", "cn-north-1"), "InvalidClientTokenId"},
+		"other code":    {base, "AuthFailure"},
+	} {
+		if !firstCredentialScopeReport(args.ctx, args.code) {
+			t.Errorf("%s was suppressed, want reported", name)
+		}
+	}
+}
 
 func TestBuildConfigWiresSDKLoggerIntoCollectorLogger(t *testing.T) {
 	cfg, err := buildConfigWithRegion("us-east-1", "ak", "sk")
